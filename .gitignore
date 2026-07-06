@@ -1,0 +1,3 @@
+# Message Centerレポートの生成物はテナント固有情報を含む可能性があるため公開対象外
+message-center-report-api/message-center-report-api*.html
+message-center-report-mcp/message-center-report-mcp*.html
