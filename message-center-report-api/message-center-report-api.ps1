@@ -1,8 +1,10 @@
 param(
-  [string]$OutputPath = ".\message-center-report-api.html",
+  [string]$OutputPath = "",
     [int]$UrgentWindowDays = 14,
     [int]$RecentDays = 0,
+  [string]$AccessToken = "",
   [switch]$UseDeviceCode,
+  [string]$TenantId = "organizations",
   [switch]$RelevanceHighOnly,
   [switch]$UrgencyOnly
 )
@@ -10,12 +12,45 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-function Ensure-GraphModule {
-    if (-not (Get-Module -ListAvailable -Name Microsoft.Graph.Authentication)) {
-        Write-Host "Installing Microsoft.Graph.Authentication ..."
-        Install-Module Microsoft.Graph.Authentication -Scope CurrentUser -Force -AllowClobber
-    }
-    Import-Module Microsoft.Graph.Authentication
+if ([string]::IsNullOrWhiteSpace($OutputPath)) {
+  $ts = (Get-Date).ToString("yyyyMMdd-HHmmss")
+  $OutputPath = Join-Path $PSScriptRoot ("message-center-report-api-" + $ts + ".html")
+}
+
+function Initialize-GraphModule {
+  if (-not (Get-Module -ListAvailable -Name Microsoft.Graph.Authentication)) {
+    Write-Host "Installing Microsoft.Graph.Authentication ..."
+    Install-Module Microsoft.Graph.Authentication -Scope CurrentUser -Force -AllowClobber
+  }
+
+  Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
+}
+
+function Connect-GraphForMessageCenter {
+  param(
+    [string]$Tenant = "organizations",
+    [switch]$UseDeviceCodeAuth
+  )
+
+  $ctx = Get-MgContext -ErrorAction SilentlyContinue
+  if ($null -ne $ctx -and $ctx.Scopes -contains "ServiceMessage.Read.All") {
+    return
+  }
+
+  $connectParams = @{
+    Scopes    = "ServiceMessage.Read.All"
+    NoWelcome = $true
+  }
+
+  if (-not [string]::IsNullOrWhiteSpace($Tenant)) {
+    $connectParams["TenantId"] = $Tenant
+  }
+
+  if ($UseDeviceCodeAuth) {
+    $connectParams["UseDeviceCode"] = $true
+  }
+
+  Connect-MgGraph @connectParams | Out-Null
 }
 
 function Get-GraphAccessTokenFromAz {
@@ -31,26 +66,94 @@ function Get-GraphAccessTokenFromAz {
   return $null
 }
 
-function Connect-GraphForMessageCenter {
-    $ctx = Get-MgContext -ErrorAction SilentlyContinue
-    if ($null -ne $ctx -and $ctx.Scopes -contains "ServiceMessage.Read.All") {
-        return
-    }
+function Get-GraphAccessTokenWithDeviceCode {
+  param(
+    [string]$Tenant = "organizations"
+  )
 
-    $connectParams = @{
-        Scopes    = "ServiceMessage.Read.All"
-        NoWelcome = $true
-    }
+  # Public client used by Azure CLI app registration for device code auth.
+  $clientId = "04b07795-8ddb-461a-bbee-02f9e1bf7b46"
+  $authority = "https://login.microsoftonline.com/$Tenant/oauth2"
+  $deviceCodeUri = "$authority/devicecode"
+  $tokenUri = "$authority/token"
 
-    if ($UseDeviceCode) {
-        $connectParams["UseDeviceCode"] = $true
+  try {
+    $deviceResp = Invoke-RestMethod -Method POST -Uri $deviceCodeUri -ContentType "application/x-www-form-urlencoded" -Body @{
+      client_id = $clientId
+      resource  = "https://graph.microsoft.com"
     }
+  }
+  catch {
+    throw "Failed to start device code sign-in. $($_.Exception.Message)"
+  }
 
-    Connect-MgGraph @connectParams | Out-Null
+  if ($deviceResp.message) {
+    Write-Host $deviceResp.message
+  }
+  else {
+    Write-Host "Open $($deviceResp.verification_url) and enter code: $($deviceResp.user_code)"
+  }
+
+  $interval = 5
+  if ($deviceResp.interval) {
+    $interval = [int]$deviceResp.interval
+  }
+
+  $expireAt = (Get-Date).AddSeconds([int]$deviceResp.expires_in)
+
+  while ((Get-Date) -lt $expireAt) {
+    Start-Sleep -Seconds $interval
+    try {
+      $tokenResp = Invoke-RestMethod -Method POST -Uri $tokenUri -ContentType "application/x-www-form-urlencoded" -Body @{
+        grant_type = "urn:ietf:params:oauth:grant-type:device_code"
+        client_id  = $clientId
+        code       = $deviceResp.device_code
+        resource   = "https://graph.microsoft.com"
+      }
+
+      if (-not [string]::IsNullOrWhiteSpace($tokenResp.access_token)) {
+        return $tokenResp.access_token.Trim()
+      }
+    }
+    catch {
+      $raw = $_.ErrorDetails.Message
+      $errCode = $null
+      if (-not [string]::IsNullOrWhiteSpace($raw)) {
+        try {
+          $json = $raw | ConvertFrom-Json
+          $errCode = $json.error
+        }
+        catch {
+          $errCode = $null
+        }
+      }
+
+      switch ($errCode) {
+        "authorization_pending" { continue }
+        "slow_down" {
+          $interval += 5
+          continue
+        }
+        "authorization_declined" { throw "Device code sign-in was declined." }
+        "expired_token" { throw "Device code expired before authentication completed." }
+        default {
+          if ($errCode) {
+            throw "Device code sign-in failed: $errCode"
+          }
+          throw "Device code sign-in failed. $($_.Exception.Message)"
+        }
+      }
+    }
+  }
+
+  throw "Device code sign-in timed out."
 }
 
 function Get-AllServiceMessages {
-  param([string]$AccessToken)
+  param(
+    [string]$AccessToken,
+    [switch]$UseGraphModule
+  )
 
     $top = 100
     $baseUrl = "https://graph.microsoft.com/beta/admin/serviceAnnouncement/messages"
@@ -62,10 +165,27 @@ function Get-AllServiceMessages {
     $pageUrl = "${baseUrl}?`$top=$top&`$skip=$skip"
     if (-not [string]::IsNullOrWhiteSpace($AccessToken)) {
       $headers = @{ Authorization = "Bearer $AccessToken" }
-      $res = Invoke-RestMethod -Method GET -Uri $pageUrl -Headers $headers
+      try {
+        $res = Invoke-RestMethod -Method GET -Uri $pageUrl -Headers $headers
+      }
+      catch {
+        $statusCode = $null
+        if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+          $statusCode = [int]$_.Exception.Response.StatusCode
+        }
+        throw "Graph API call failed (status: $statusCode). Verify Azure CLI login plus permissions: ServiceMessage.Read.All and Message Center Reader role."
+      }
+    }
+    elseif ($UseGraphModule) {
+      try {
+        $res = Invoke-MgGraphRequest -Method GET -Uri $pageUrl -OutputType PSObject
+      }
+      catch {
+        throw "Graph PowerShell call failed. Verify consent for ServiceMessage.Read.All and Message Center Reader role. $($_.Exception.Message)"
+      }
     }
     else {
-      $res = Invoke-MgGraphRequest -Method GET -Uri $pageUrl -OutputType PSObject
+      throw "AccessToken is required. Sign in with Azure CLI and re-run."
     }
 
       $pageItems = $null
@@ -409,22 +529,55 @@ function Get-StatusColor {
     }
   }
 
-$accessToken = $null
+$accessToken = $AccessToken
+$useGraphModule = $false
 
 if ([string]::IsNullOrWhiteSpace($accessToken)) {
-  Ensure-GraphModule
-  Connect-GraphForMessageCenter
+  try {
+    Initialize-GraphModule
+    Connect-GraphForMessageCenter -Tenant $TenantId -UseDeviceCodeAuth:$UseDeviceCode
+    $useGraphModule = $true
+    Write-Host "Auth mode: Microsoft Graph PowerShell"
+  }
+  catch {
+    if ($UseDeviceCode) {
+      $accessToken = Get-GraphAccessTokenWithDeviceCode -Tenant $TenantId
+    }
+    else {
+      $accessToken = Get-GraphAccessTokenFromAz
+    }
+
+    if ([string]::IsNullOrWhiteSpace($accessToken)) {
+      throw "Failed to authenticate with both Graph PowerShell and Azure CLI token. Required permission/role: ServiceMessage.Read.All and Message Center Reader. GraphAuthError: $($_.Exception.Message)"
+    }
+
+    Write-Host "Auth mode: Azure CLI token fallback"
+  }
 }
 
 $now = Get-Date
 try {
-  $allMessages = Get-AllServiceMessages -AccessToken $accessToken
+  if ($useGraphModule) {
+    $allMessages = Get-AllServiceMessages -UseGraphModule
+  }
+  else {
+    $allMessages = Get-AllServiceMessages -AccessToken $accessToken
+  }
 }
 catch {
-  # If token-based call fails (403/unknown), retry once with explicit Graph auth.
-  Ensure-GraphModule
-  Connect-GraphForMessageCenter
-  $allMessages = Get-AllServiceMessages -AccessToken $null
+  if ($useGraphModule) {
+    throw "Failed to retrieve Message Center items via Graph PowerShell auth. $($_.Exception.Message)"
+  }
+
+  try {
+    Initialize-GraphModule
+    Connect-GraphForMessageCenter -Tenant $TenantId -UseDeviceCodeAuth:$UseDeviceCode
+    $allMessages = Get-AllServiceMessages -UseGraphModule
+    Write-Host "Data path switched to Microsoft Graph PowerShell after token path failure"
+  }
+  catch {
+    throw "Failed to retrieve Message Center items. Token path error: $($_.Exception.Message)"
+  }
 }
 
 $recentCutoff = $null
@@ -1160,9 +1313,14 @@ else {
     $html = $html.Replace("__CONTENT__", $empty)
 }
 
-$target = Resolve-Path -LiteralPath (Split-Path -Parent $OutputPath) -ErrorAction SilentlyContinue
+$outputDirectory = Split-Path -Parent $OutputPath
+if ([string]::IsNullOrWhiteSpace($outputDirectory)) {
+  $outputDirectory = "."
+}
+
+$target = Resolve-Path -LiteralPath $outputDirectory -ErrorAction SilentlyContinue
 if (-not $target) {
-    New-Item -Path (Split-Path -Parent $OutputPath) -ItemType Directory -Force | Out-Null
+  New-Item -Path $outputDirectory -ItemType Directory -Force | Out-Null
 }
 
 Set-Content -Path $OutputPath -Value $html -Encoding UTF8

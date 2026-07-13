@@ -16,7 +16,7 @@ user-invocable: true
 
 ## What This Skill Uses
 
-- Workspace root script: [run-report.ps1](./scripts/run-report.ps1)
+- Skill helper script: [run-report.ps1](./scripts/run-report.ps1)
 - Main implementation: `message-center-report-api/message-center-report-api.ps1`
 - Output HTML: `message-center-report-api/message-center-report-api.html`
 

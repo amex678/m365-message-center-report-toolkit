@@ -20,43 +20,93 @@
 ## 前提条件
 
 - Windows PowerShell または PowerShell 7
-- Microsoft Graph PowerShell SDK
-  - 初回実行時に `Microsoft.Graph.Authentication` を自動導入
+- Azure CLI (`az`)
+- Microsoft Graph PowerShell (`Microsoft.Graph.Authentication`) ※未導入時はスクリプトが自動インストールを試行
+- `az login` 済みであること
 - 実行ユーザーに以下が必要
   - Graph API permission: `ServiceMessage.Read.All`
   - Microsoft 365 管理ロール: `Message Center Reader` 以上
 
+## 認証方式
+
+- 既定は Microsoft Graph PowerShell 認証 (`Connect-MgGraph`) を使用します。
+- 既定認証に失敗した場合は Azure CLI トークン方式へ自動フォールバックします。
+- `-AccessToken` を指定した場合はトークン方式を優先します。
+
 ## 実行方法
+
+既定動作:
+
+- `-OutputPath` 未指定時は、毎回タイムスタンプ付きの新規HTMLを作成します（上書きしません）。
+- 固定ファイルを更新したい場合のみ `-OutputPath` を明示指定してください。
+
+直接実行（推奨）:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\message-center-report-api\message-center-report-api.ps1
+```
+
+固定ファイル名で出力する場合:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\message-center-report-api\message-center-report-api.ps1 -OutputPath .\message-center-report-api\message-center-report-api.html
+```
 
 ### 全件表示レポートを生成
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\message-center-report-api.ps1 -OutputPath .\message-center-report-api.html
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\message-center-report-api.ps1
 ```
 
 ### Relevance = High のみで生成
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\message-center-report-api.ps1 -OutputPath .\message-center-report-api.html -RelevanceHighOnly
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\message-center-report-api.ps1 -RelevanceHighOnly
 ```
 
 ### UrgencyScore >= 50 のみで生成
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\message-center-report-api.ps1 -OutputPath .\message-center-report-api.html -UrgencyOnly
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\message-center-report-api.ps1 -UrgencyOnly
 ```
 
 ### 直近更新 N 日に絞って生成
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\message-center-report-api.ps1 -OutputPath .\message-center-report-api.html -RecentDays 30
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\message-center-report-api.ps1 -RecentDays 30
 ```
 
-### デバイスコード認証を使う場合
+### 明示的にアクセストークンを渡す場合
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\message-center-report-api.ps1 -OutputPath .\message-center-report-api.html -UseDeviceCode
+$token = az account get-access-token --resource-type ms-graph --query accessToken -o tsv
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\message-center-report-api\message-center-report-api.ps1 -OutputPath .\message-center-report-api\message-center-report-api.html -AccessToken $token
 ```
+
+## API 方式の権限チェック (短縮版)
+
+1. Azure CLI ログイン確認
+
+```powershell
+az account show --query "{tenantId:tenantId, user:user.name}" -o table
+```
+
+2. Graph トークン取得確認
+
+```powershell
+az account get-access-token --resource-type ms-graph --query accessToken -o tsv | Measure-Object -Character
+```
+
+3. Message Center API 到達確認 (`403` の場合は権限不足)
+
+```powershell
+$token = az account get-access-token --resource-type ms-graph --query accessToken -o tsv
+Invoke-RestMethod -Uri "https://graph.microsoft.com/v1.0/admin/serviceAnnouncement/messages?$top=1" -Headers @{ Authorization = "Bearer $token" }
+```
+
+4. 必要権限
+- Graph API permission: `ServiceMessage.Read.All`
+- Microsoft 365 管理ロール: `Message Center Reader` 以上
 
 ## 現在のレポート仕様
 
@@ -128,7 +178,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\message-center-report-api.ps1 -O
 
 ## 既知の注意点
 
-- `-UseDeviceCode` は権限不足や認証未完了時に失敗することがある
+- Azure CLI でサインインしていない場合は実行に失敗する
 - 一部テナントでは Graph beta の応答内容が変わる可能性がある
 - Relevance は API の明示値がない場合、派生ロジックで補完している
 

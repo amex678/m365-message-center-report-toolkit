@@ -9,8 +9,8 @@ model: "GPT-5 (copilot)"
 Refresh the Microsoft 365 Message Center MCP-backed report for this workspace.
 
 Requirements:
-- Use the existing workspace implementation in [message-center-report-mcp.ps1](../message-center-report-mcp/message-center-report-mcp.ps1).
-- Generate or update [message-center-report-mcp.html](../message-center-report-mcp/message-center-report-mcp.html).
+- Use the existing workspace implementation in [message-center-report-mcp.ps1](../../message-center-report-mcp/message-center-report-mcp.ps1).
+- Generate or update [message-center-report-mcp.html](../../message-center-report-mcp/message-center-report-mcp.html).
 - Respect the requested mode:
   - default: all items
   - `-RelevanceHighOnly`
